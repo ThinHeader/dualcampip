@@ -95,6 +95,7 @@ class DualCamEngine(
     private var asrEngine: SherpaAsrEngine? = null
     private var asrSink: MicrophoneSource.Sink? = null
     private var asrStarting = false
+    private var asrRestartPending = false
     private var hostActive = false
 
     init {
@@ -169,6 +170,19 @@ class DualCamEngine(
 
     fun onHostStart() {
         hostActive = true
+        val prompt = _state.value.teleprompter
+        if (prompt.enabled && prompt.tokenCount > 0 && asrEngine == null) {
+            // 回到前台要重建识别引擎（模型加载 4 秒左右）。这期间先显示「加载中」，
+            // 别停在「已暂停」——那四秒会让人以为提词器坏了。
+            _state.update {
+                it.copy(
+                    teleprompter = it.teleprompter.copy(
+                        phase = TeleprompterPhase.Loading,
+                        message = null,
+                    ),
+                )
+            }
+        }
         val surface = previewSurface ?: return
         if (!cameraGranted) return
         onSurfaceAvailable(surface, previewWidth, previewHeight, displayRotation)
@@ -188,6 +202,12 @@ class DualCamEngine(
                             phase = TeleprompterPhase.Off,
                             heard = "",
                             score = 0f,
+                            // 说清楚这是「进后台了，回来就继续」，不是功能坏了。
+                            message = if (it.teleprompter.enabled) {
+                                app.getString(R.string.teleprompter_paused)
+                            } else {
+                                it.teleprompter.message
+                            },
                         ),
                     )
                 }
@@ -308,6 +328,9 @@ class DualCamEngine(
                     cursor = 0,
                     score = 0f,
                     message = null,
+                    // 立刻进入加载态。否则在引擎建好之前，状态栏一直显示「已暂停」，
+                    // 看起来像功能没开起来——其实只是模型还在加载。
+                    phase = TeleprompterPhase.Loading,
                 ),
             )
         }
@@ -340,8 +363,12 @@ class DualCamEngine(
         }
     }
 
-    fun stepPrompt(delta: Int) {
-        promptTracker.step(delta)
+    /**
+     * Jumps straight to a token. The overlay computes which line the user means, so the
+     * buttons move by whole lines instead of a few characters.
+     */
+    fun seekPrompt(tokenIndex: Int) {
+        promptTracker.seekTo(tokenIndex)
         _state.update {
             it.copy(teleprompter = it.teleprompter.copy(cursor = promptTracker.cursor))
         }
@@ -369,7 +396,15 @@ class DualCamEngine(
 
     private fun startAsrIfReady() {
         val prompt = _state.value.teleprompter
-        if (!prompt.enabled || !hostActive || asrEngine != null || asrStarting) return
+        if (!prompt.enabled || !hostActive || asrStarting) return
+        if (asrEngine != null) {
+            // 上一次 ON_STOP 的清理还挂在协程里没跑完。这里不能直接放弃：
+            // 放弃之后再没有别的地方会来启动，提词器就永远停在「已暂停」——
+            // 这正是快速切后台再回来时「经常显示已暂停」的成因。
+            // 记一笔，等清理结束时补一次启动。
+            asrRestartPending = true
+            return
+        }
         if (prompt.tokenCount == 0) {
             _state.update {
                 it.copy(
@@ -487,9 +522,16 @@ class DualCamEngine(
     private suspend fun shutdownAsr() {
         asrSink?.let { microphone.removeSink(it) }
         asrSink = null
-        val engine = asrEngine ?: return
-        asrEngine = null
-        withContext(Dispatchers.IO) { engine.stop() }
+        val engine = asrEngine
+        if (engine != null) {
+            asrEngine = null
+            withContext(Dispatchers.IO) { engine.stop() }
+        }
+        // 清理完如果人已经回到前台（快速切走又切回），把被挡掉的那次启动补上。
+        if (asrRestartPending) {
+            asrRestartPending = false
+            if (hostActive && _state.value.teleprompter.enabled) startAsrIfReady()
+        }
     }
 
     fun releaseAsync() {

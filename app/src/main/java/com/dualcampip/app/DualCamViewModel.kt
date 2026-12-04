@@ -42,7 +42,7 @@ class DualCamViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateScript(script: String) = engine.updateScript(script)
 
-    fun stepPrompt(delta: Int) = engine.stepPrompt(delta)
+    fun seekPrompt(tokenIndex: Int) = engine.seekPrompt(tokenIndex)
 
     fun resetPrompt() = engine.resetPrompt()
 

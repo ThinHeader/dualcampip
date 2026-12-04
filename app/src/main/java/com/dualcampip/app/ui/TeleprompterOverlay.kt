@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,7 +32,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,6 +56,8 @@ import com.dualcampip.app.ui.theme.Muted
 import com.dualcampip.app.ui.theme.Paper
 import com.dualcampip.app.ui.theme.RecordRed
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * Preview-only teleprompter. It reads the script, highlights the token the speaker should
@@ -64,7 +69,7 @@ fun TeleprompterOverlay(
     state: TeleprompterUi,
     onEdit: () -> Unit,
     onClose: () -> Unit,
-    onStep: (Int) -> Unit,
+    onSeek: (Int) -> Unit,
     onReset: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -93,8 +98,40 @@ fun TeleprompterOverlay(
         val token = tokens.getOrNull(state.cursor) ?: tokens.lastOrNull()
         token?.let { lineIndexFor(it.start, lineStarts) } ?: 0
     }
-    LaunchedEffect(activeLine) {
-        listState.animateScrollToItem((activeLine - 1).coerceAtLeast(0))
+
+    // 让当前行始终留在视口里。
+    //
+    // 原来这里是 animateScrollToItem(activeLine - 1)。animateScrollToItem 是挂起动画，
+    // 而 LaunchedEffect 的 key 是 activeLine —— 识别结果每几百毫秒来一次，游标一跨行
+    // 就取消上一个协程，动画永远走不完。表现就是列表卡在半路（上一行被裁掉半截）、
+    // 当前行一路往下跑，最后整行滑出屏幕，用户看不到下一句该念什么。
+    //
+    // 现在改成一次定位到「视口上部四分之一」：不追动画就不会被打断，
+    // 而且当前行上方留出上一句的上下文，下方留出六到七行后文。
+    val latestLine = rememberUpdatedState(activeLine)
+
+    LaunchedEffect(listState, lines.size) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                // 手指滑走以后，光标行可能跑到屏幕外；停手就把它拉回来。
+                if (!scrolling) ensureLineVisible(listState, latestLine.value)
+            }
+    }
+
+    LaunchedEffect(listState, activeLine) {
+        ensureLineVisible(listState, activeLine)
+    }
+
+    // 「上一句 / 下一句」按整行跳。原来一次只挪 6 个 token，中文里就是 6 个汉字，
+    // 而一行有二十来个字——点一下连三分之一行都不到，看起来像没反应。
+    // 空行（只有换行符）会被跳过，直接落到上下一个真正有字的行。
+    fun firstTokenIn(range: IntProgression): Int? {
+        for (line in range) {
+            val first = tokensByLine.getOrNull(line)?.firstOrNull()
+            if (first != null) return first.index
+        }
+        return null
     }
 
     Column(
@@ -171,8 +208,12 @@ fun TeleprompterOverlay(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CompactTextButton(stringResource(R.string.teleprompter_prev)) { onStep(-6) }
-            CompactTextButton(stringResource(R.string.teleprompter_next)) { onStep(6) }
+            CompactTextButton(stringResource(R.string.teleprompter_prev)) {
+                firstTokenIn((activeLine - 1) downTo 0)?.let(onSeek)
+            }
+            CompactTextButton(stringResource(R.string.teleprompter_next)) {
+                firstTokenIn((activeLine + 1)..lines.lastIndex)?.let(onSeek)
+            }
             CompactTextButton(stringResource(R.string.teleprompter_restart), onClick = onReset)
             Spacer(Modifier.weight(1f))
             if (state.phase == TeleprompterPhase.Running && state.heard.isNotBlank()) {
@@ -205,6 +246,38 @@ private fun lineIndexFor(offset: Int, lineStarts: List<Int>): Int {
         if (lineStarts[i] <= offset) index = i else break
     }
     return index
+}
+
+/**
+ * Puts [line] at roughly a quarter of the viewport height, and leaves it alone while it
+ * already sits in the comfortable band. Uses an instant scroll on purpose: recognition
+ * updates keep arriving, and every animateScrollToItem would be cancelled by the next
+ * one, leaving the list frozen halfway and the current line drifting off screen.
+ */
+private suspend fun ensureLineVisible(listState: LazyListState, line: Int) {
+    val info = listState.layoutInfo
+    val height = info.viewportEndOffset - info.viewportStartOffset
+    if (height <= 0) return
+
+    val anchor = height / 4
+    val item = info.visibleItemsInfo.firstOrNull { it.index == line }
+
+    if (item == null) {
+        listState.scrollToItem(line, -anchor)
+        return
+    }
+
+    val top = item.offset
+    val bottom = item.offset + item.size
+    val comfortablyTop = info.viewportStartOffset + height / 5
+    val comfortablyBottom = info.viewportEndOffset - height / 5
+
+    val outside = top < info.viewportStartOffset || bottom > info.viewportEndOffset
+    val tooLow = top < comfortablyTop || bottom > comfortablyBottom
+
+    if (outside || tooLow) {
+        listState.scrollToItem(line, -anchor)
+    }
 }
 
 private fun buildLine(

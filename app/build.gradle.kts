@@ -22,8 +22,8 @@ android {
         applicationId = "com.dualcampip.app"
         minSdk = 30
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Phones are arm64 today; x86_64 is needed by the MuMu emulator used for testing.

@@ -51,6 +51,7 @@
     <string name="preview_cd">双摄合成预览</string>
     <string name="teleprompter">提词器</string>
     <string name="teleprompter_idle">已暂停</string>
+    <string name="teleprompter_paused">已暂停 · 回到前台自动继续</string>
     <string name="teleprompter_loading">正在加载离线识别模型…</string>
     <string name="teleprompter_score">匹配 %1$d%%</string>
     <string name="teleprompter_empty">还没有提词稿。点“编辑”粘贴或输入稿子，识别会跟着你读到的位置滚动。</string>

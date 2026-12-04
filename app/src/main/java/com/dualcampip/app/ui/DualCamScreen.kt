@@ -194,7 +194,7 @@ fun DualCamApp(viewModel: DualCamViewModel = viewModel()) {
                     viewModel.setTeleprompterEnabled(!state.teleprompter.enabled)
                 },
                 onEditScript = { showScriptEditor = true },
-                onStepPrompt = viewModel::stepPrompt,
+                onSeekPrompt = viewModel::seekPrompt,
                 onResetPrompt = viewModel::resetPrompt,
             )
         }
@@ -264,7 +264,7 @@ private fun CameraPane(
     teleprompter: TeleprompterUi,
     onToggleTeleprompter: () -> Unit,
     onEditScript: () -> Unit,
-    onStepPrompt: (Int) -> Unit,
+    onSeekPrompt: (Int) -> Unit,
     onResetPrompt: () -> Unit,
 ) {
     val probing = state.phase == Phase.Probing || state.permission == PermissionState.Unknown
@@ -315,7 +315,7 @@ private fun CameraPane(
                 state = teleprompter,
                 onEdit = onEditScript,
                 onClose = onToggleTeleprompter,
-                onStep = onStepPrompt,
+                onSeek = onSeekPrompt,
                 onReset = onResetPrompt,
                 modifier = Modifier.align(Alignment.TopCenter),
             )

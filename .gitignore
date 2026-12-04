@@ -12,4 +12,5 @@ captures/
 *.aab
 .externalNativeBuild/
 agent-tools/
+out/
 .DS_Store
