@@ -38,6 +38,14 @@ class DualCamViewModel(app: Application) : AndroidViewModel(app) {
 
     fun togglePipVisibility() = engine.togglePipVisibility()
 
+    fun setTeleprompterEnabled(enabled: Boolean) = engine.setTeleprompterEnabled(enabled)
+
+    fun updateScript(script: String) = engine.updateScript(script)
+
+    fun stepPrompt(delta: Int) = engine.stepPrompt(delta)
+
+    fun resetPrompt() = engine.resetPrompt()
+
     override fun onCleared() {
         engine.releaseAsync()
     }

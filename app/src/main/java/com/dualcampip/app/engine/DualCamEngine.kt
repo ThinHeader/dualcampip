@@ -10,6 +10,9 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.concurrent.futures.await
 import androidx.lifecycle.LifecycleOwner
 import com.dualcampip.app.R
+import com.dualcampip.app.asr.SherpaAsrEngine
+import com.dualcampip.app.audio.LinearResampler
+import com.dualcampip.app.audio.MicrophoneSource
 import com.dualcampip.app.camera.DualCameraSession
 import com.dualcampip.app.encode.CompositeRecorder
 import com.dualcampip.app.model.CameraSlot
@@ -18,10 +21,15 @@ import com.dualcampip.app.model.StreamGeometry
 import com.dualcampip.app.render.GlCompositor
 import com.dualcampip.app.render.uprightAspect
 import com.dualcampip.app.settings.PipSettingsStore
+import com.dualcampip.app.teleprompter.PromptTracker
+import com.dualcampip.app.teleprompter.ScriptStore
+import com.dualcampip.app.teleprompter.ScriptTokenizer
 import com.dualcampip.app.ui.DualCamUiState
 import com.dualcampip.app.ui.PermissionState
 import com.dualcampip.app.ui.Phase
 import com.dualcampip.app.ui.RecordingUi
+import com.dualcampip.app.ui.TeleprompterPhase
+import com.dualcampip.app.ui.TeleprompterUi
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,17 +58,26 @@ class DualCamEngine(
 ) {
     private val compositor = GlCompositor()
     private val settings = PipSettingsStore(app)
+    private val scripts = ScriptStore(app)
+    private val microphone = MicrophoneSource()
     private val main = Handler(Looper.getMainLooper())
     private val session = DualCameraSession(app, SessionListener())
     private val opMutex = Mutex()
     private val sessionGen = AtomicInteger(0)
     private val released = AtomicBoolean(false)
 
+    private val initialScript = scripts.load()
+    private var promptTracker = PromptTracker(initialScript)
+
     private val _state = MutableStateFlow(
         DualCamUiState(
             pip = settings.load(),
             pipSlot = settings.loadPipSlot(),
             pipVisible = settings.loadPipVisible(),
+            teleprompter = TeleprompterUi(
+                script = initialScript,
+                tokenCount = promptTracker.tokenCount,
+            ),
         ),
     )
     val state: StateFlow<DualCamUiState> = _state.asStateFlow()
@@ -74,6 +92,10 @@ class DualCamEngine(
     private var recorder: CompositeRecorder? = null
     private var recordingActive = false
     private var provider: ProcessCameraProvider? = null
+    private var asrEngine: SherpaAsrEngine? = null
+    private var asrSink: MicrophoneSource.Sink? = null
+    private var asrStarting = false
+    private var hostActive = false
 
     init {
         val initial = _state.value
@@ -92,6 +114,21 @@ class DualCamEngine(
     fun onPermissions(camera: Boolean, audio: Boolean) {
         cameraGranted = camera
         audioGranted = audio
+        if (!audio) {
+            stopAsrOnly()
+            _state.update {
+                it.copy(
+                    teleprompter = if (it.teleprompter.enabled) {
+                        it.teleprompter.copy(
+                            phase = TeleprompterPhase.Error,
+                            message = app.getString(R.string.audio_failed),
+                        )
+                    } else {
+                        it.teleprompter
+                    },
+                )
+            }
+        }
         if (!camera) {
             _state.update {
                 it.copy(
@@ -106,6 +143,7 @@ class DualCamEngine(
         _state.update { it.copy(permission = PermissionState.Granted) }
         val surface = previewSurface ?: return
         onSurfaceAvailable(surface, previewWidth, previewHeight, displayRotation)
+        startAsrIfReady()
     }
 
     fun onSurfaceAvailable(surface: Surface, width: Int, height: Int, rotation: Int) {
@@ -130,16 +168,29 @@ class DualCamEngine(
     }
 
     fun onHostStart() {
+        hostActive = true
         val surface = previewSurface ?: return
         if (!cameraGranted) return
         onSurfaceAvailable(surface, previewWidth, previewHeight, displayRotation)
+        startAsrIfReady()
     }
 
     fun onHostStop() {
+        hostActive = false
         sessionGen.incrementAndGet()
         scope.launch {
             opMutex.withLock {
                 finishRecordingIfNeeded()
+                shutdownAsr()
+                _state.update {
+                    it.copy(
+                        teleprompter = it.teleprompter.copy(
+                            phase = TeleprompterPhase.Off,
+                            heard = "",
+                            score = 0f,
+                        ),
+                    )
+                }
                 withContext(Dispatchers.Main) { session.stop() }
                 compositor.detachPreview()
             }
@@ -156,7 +207,7 @@ class DualCamEngine(
         scope.launch {
             opMutex.withLock {
                 if (released.get() || recordingActive || _state.value.unsupportedMessage != null) return@withLock
-                val rec = CompositeRecorder(app)
+                val rec = CompositeRecorder(app, microphone)
                 try {
                     val encoderSurface = withContext(Dispatchers.IO) { rec.start() }
                     compositor.beginRecording(encoderSurface)
@@ -209,13 +260,98 @@ class DualCamEngine(
     fun swapPipCamera() {
         val snapshot = _state.value
         if (!snapshot.dualActive) return
-        val next = when (snapshot.pipSlot) {
-            CameraSlot.FRONT -> CameraSlot.REAR
-            CameraSlot.REAR -> CameraSlot.FRONT
+        setPipSlot(
+            when (snapshot.pipSlot) {
+                CameraSlot.FRONT -> CameraSlot.REAR
+                CameraSlot.REAR -> CameraSlot.FRONT
+            },
+        )
+    }
+
+    fun setPipSlot(slot: CameraSlot) {
+        if (_state.value.pipSlot == slot) return
+        settings.savePipSlot(slot)
+        compositor.updatePipSlot(slot)
+        _state.update { it.copy(pipSlot = slot) }
+    }
+
+    /**
+     * Turns the teleprompter on or off. Enabling it also puts the front camera full
+     * screen when both cameras are live, because that is the selfie framing this is for.
+     * The overlay is preview-only; nothing is burned into the recording.
+     */
+    fun setTeleprompterEnabled(enabled: Boolean) {
+        val snapshot = _state.value
+        if (enabled == snapshot.teleprompter.enabled) return
+        if (!enabled) {
+            stopAsrOnly()
+            _state.update {
+                it.copy(
+                    teleprompter = it.teleprompter.copy(
+                        enabled = false,
+                        phase = TeleprompterPhase.Off,
+                        heard = "",
+                        score = 0f,
+                        message = null,
+                    ),
+                )
+            }
+            return
         }
-        settings.savePipSlot(next)
-        compositor.updatePipSlot(next)
-        _state.update { it.copy(pipSlot = next) }
+
+        promptTracker.reset()
+        _state.update {
+            it.copy(
+                teleprompter = it.teleprompter.copy(
+                    enabled = true,
+                    heard = "",
+                    cursor = 0,
+                    score = 0f,
+                    message = null,
+                ),
+            )
+        }
+        if (snapshot.dualActive && snapshot.pipSlot == CameraSlot.FRONT) {
+            setPipSlot(CameraSlot.REAR)
+        }
+        startAsrIfReady()
+    }
+
+    /** Saves a new script and restarts tracking from its first token. */
+    fun updateScript(script: String) {
+        scripts.save(script)
+        promptTracker = PromptTracker(script)
+        _state.update {
+            it.copy(
+                teleprompter = it.teleprompter.copy(
+                    script = script,
+                    tokenCount = promptTracker.tokenCount,
+                    cursor = 0,
+                    heard = "",
+                    score = 0f,
+                    message = null,
+                ),
+            )
+        }
+        if (promptTracker.tokenCount == 0) {
+            stopAsrOnly()
+        } else {
+            startAsrIfReady()
+        }
+    }
+
+    fun stepPrompt(delta: Int) {
+        promptTracker.step(delta)
+        _state.update {
+            it.copy(teleprompter = it.teleprompter.copy(cursor = promptTracker.cursor))
+        }
+    }
+
+    fun resetPrompt() {
+        promptTracker.reset()
+        _state.update {
+            it.copy(teleprompter = it.teleprompter.copy(cursor = 0, heard = "", score = 0f))
+        }
     }
 
     /**
@@ -230,6 +366,131 @@ class DualCamEngine(
     }
 
     fun togglePipVisibility() = setPipVisible(!_state.value.pipVisible)
+
+    private fun startAsrIfReady() {
+        val prompt = _state.value.teleprompter
+        if (!prompt.enabled || !hostActive || asrEngine != null || asrStarting) return
+        if (prompt.tokenCount == 0) {
+            _state.update {
+                it.copy(
+                    teleprompter = it.teleprompter.copy(
+                        phase = TeleprompterPhase.Off,
+                        message = app.getString(R.string.teleprompter_empty),
+                    ),
+                )
+            }
+            return
+        }
+        if (!audioGranted) {
+            _state.update {
+                it.copy(
+                    teleprompter = it.teleprompter.copy(
+                        phase = TeleprompterPhase.Error,
+                        message = app.getString(R.string.audio_failed),
+                    ),
+                )
+            }
+            return
+        }
+
+        asrStarting = true
+        _state.update {
+            it.copy(
+                teleprompter = it.teleprompter.copy(
+                    phase = TeleprompterPhase.Loading,
+                    message = null,
+                ),
+            )
+        }
+        scope.launch {
+            try {
+                val engine = withContext(Dispatchers.IO) {
+                    SherpaAsrEngine(app) { text ->
+                        scope.launch(Dispatchers.Main) { onHeard(text) }
+                    }.also { it.start() }
+                }
+                if (!_state.value.teleprompter.enabled || !hostActive || released.get()) {
+                    withContext(Dispatchers.IO) { engine.stop() }
+                    return@launch
+                }
+
+                val resampler = LinearResampler(
+                    inputRate = MicrophoneSource.SAMPLE_RATE,
+                    outputRate = SherpaAsrEngine.SAMPLE_RATE,
+                )
+                val sink = MicrophoneSource.Sink { samples, count ->
+                    engine.submit(resampler.process(samples, count))
+                }
+                asrEngine = engine
+                asrSink = sink
+                microphone.addSink(sink)
+                _state.update {
+                    it.copy(
+                        teleprompter = it.teleprompter.copy(
+                            phase = TeleprompterPhase.Running,
+                            message = null,
+                        ),
+                    )
+                }
+
+                // AudioRecord reports most permission/route failures on the capture thread.
+                delay(500)
+                if (microphone.lastFailure != null && _state.value.teleprompter.enabled) {
+                    _state.update {
+                        it.copy(
+                            teleprompter = it.teleprompter.copy(
+                                phase = TeleprompterPhase.Error,
+                                message = app.getString(R.string.teleprompter_mic_failed),
+                            ),
+                        )
+                    }
+                    stopAsrOnly()
+                }
+            } catch (thrown: Throwable) {
+                Log.e(TAG, "teleprompter recognizer failed", thrown)
+                _state.update {
+                    it.copy(
+                        teleprompter = it.teleprompter.copy(
+                            phase = TeleprompterPhase.Error,
+                            message = app.getString(R.string.teleprompter_model_failed),
+                        ),
+                    )
+                }
+            } finally {
+                asrStarting = false
+            }
+        }
+    }
+
+    private fun onHeard(text: String) {
+        if (!_state.value.teleprompter.enabled) return
+        val match = promptTracker.update(text)
+        _state.update {
+            it.copy(
+                teleprompter = it.teleprompter.copy(
+                    heard = text,
+                    cursor = match.cursor,
+                    score = match.score,
+                ),
+            )
+        }
+    }
+
+    private fun stopAsrOnly() {
+        asrSink?.let { microphone.removeSink(it) }
+        asrSink = null
+        val engine = asrEngine ?: return
+        asrEngine = null
+        scope.launch(Dispatchers.IO) { engine.stop() }
+    }
+
+    private suspend fun shutdownAsr() {
+        asrSink?.let { microphone.removeSink(it) }
+        asrSink = null
+        val engine = asrEngine ?: return
+        asrEngine = null
+        withContext(Dispatchers.IO) { engine.stop() }
+    }
 
     fun releaseAsync() {
         if (!released.compareAndSet(false, true)) return
@@ -251,6 +512,8 @@ class DualCamEngine(
                         latch.countDown()
                     }
                     latch.await(2, TimeUnit.SECONDS)
+                    shutdownAsr()
+                    microphone.release()
                 }
             }
             compositor.release()

@@ -87,6 +87,7 @@ fun DualCamApp(viewModel: DualCamViewModel = viewModel()) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var showSettings by remember { mutableStateOf(false) }
+    var showScriptEditor by remember { mutableStateOf(false) }
 
     LaunchedEffect(lifecycleOwner) {
         viewModel.attachLifecycle(lifecycleOwner)
@@ -188,6 +189,13 @@ fun DualCamApp(viewModel: DualCamViewModel = viewModel()) {
                 onMovePip = viewModel::updatePip,
                 onSwapPip = viewModel::swapPipCamera,
                 onTogglePipVisible = viewModel::togglePipVisibility,
+                teleprompter = state.teleprompter,
+                onToggleTeleprompter = {
+                    viewModel.setTeleprompterEnabled(!state.teleprompter.enabled)
+                },
+                onEditScript = { showScriptEditor = true },
+                onStepPrompt = viewModel::stepPrompt,
+                onResetPrompt = viewModel::resetPrompt,
             )
         }
         if (showSettings && state.permission == PermissionState.Granted) {
@@ -196,6 +204,16 @@ fun DualCamApp(viewModel: DualCamViewModel = viewModel()) {
                 locked = state.recording is RecordingUi.Active || state.recording is RecordingUi.Saving,
                 onDismiss = { showSettings = false },
                 onChange = viewModel::updatePip,
+            )
+        }
+        if (showScriptEditor) {
+            ScriptEditorSheet(
+                script = state.teleprompter.script,
+                onDismiss = { showScriptEditor = false },
+                onSave = {
+                    viewModel.updateScript(it)
+                    showScriptEditor = false
+                },
             )
         }
     }
@@ -243,6 +261,11 @@ private fun CameraPane(
     onMovePip: (PipConfig) -> Unit,
     onSwapPip: () -> Unit,
     onTogglePipVisible: () -> Unit,
+    teleprompter: TeleprompterUi,
+    onToggleTeleprompter: () -> Unit,
+    onEditScript: () -> Unit,
+    onStepPrompt: (Int) -> Unit,
+    onResetPrompt: () -> Unit,
 ) {
     val probing = state.phase == Phase.Probing || state.permission == PermissionState.Unknown
     // Geometry stays frozen while recording; swapping or hiding is still allowed.
@@ -287,6 +310,16 @@ private fun CameraPane(
                 onToggleVisible = onTogglePipVisible,
             )
         }
+        if (state.permission == PermissionState.Granted && teleprompter.enabled) {
+            TeleprompterOverlay(
+                state = teleprompter,
+                onEdit = onEditScript,
+                onClose = onToggleTeleprompter,
+                onStep = onStepPrompt,
+                onReset = onResetPrompt,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        }
         RecordButton(
             state = state,
             onRecord = onRecord,
@@ -296,6 +329,16 @@ private fun CameraPane(
                 .navigationBarsPadding()
                 .padding(bottom = 28.dp),
         )
+        if (state.permission == PermissionState.Granted && !teleprompter.enabled) {
+            TeleprompterPill(
+                onClick = onToggleTeleprompter,
+                onLongClick = onEditScript,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 20.dp, bottom = 44.dp),
+            )
+        }
     }
 }
 

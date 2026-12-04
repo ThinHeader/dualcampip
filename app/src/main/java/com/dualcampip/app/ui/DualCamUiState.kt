@@ -18,6 +18,7 @@ data class DualCamUiState(
     val pipSlot: CameraSlot = CameraSlot.FRONT,
     /** False hides the small window from the preview and from the recording. */
     val pipVisible: Boolean = true,
+    val teleprompter: TeleprompterUi = TeleprompterUi(),
 ) {
     /** Upright aspect (width/height) of whichever stream currently sits in the PiP. */
     val pipAspect: Float

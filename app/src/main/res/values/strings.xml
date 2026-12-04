@@ -49,4 +49,24 @@
     <string name="frame_label">成片范围</string>
     <string name="recording_label">录制中</string>
     <string name="preview_cd">双摄合成预览</string>
+    <string name="teleprompter">提词器</string>
+    <string name="teleprompter_idle">已暂停</string>
+    <string name="teleprompter_loading">正在加载离线识别模型…</string>
+    <string name="teleprompter_score">匹配 %1$d%%</string>
+    <string name="teleprompter_empty">还没有提词稿。点“编辑”粘贴或输入稿子，识别会跟着你读到的位置滚动。</string>
+    <string name="teleprompter_model_failed">提词器模型加载失败。请确认安装包里的识别模型完整。</string>
+    <string name="teleprompter_mic_failed">麦克风无法启动，提词器已停止跟随。</string>
+    <string name="teleprompter_edit">编辑</string>
+    <string name="teleprompter_close">收起</string>
+    <string name="teleprompter_smaller">A−</string>
+    <string name="teleprompter_larger">A+</string>
+    <string name="teleprompter_prev">上一句</string>
+    <string name="teleprompter_next">下一句</string>
+    <string name="teleprompter_restart">重来</string>
+    <string name="teleprompter_script_title">提词稿</string>
+    <string name="teleprompter_script_hint">按你平时说话的断句写。识别只在本机进行，稿子和录音都不会上传。</string>
+    <string name="teleprompter_script_placeholder">把要念的稿子粘贴到这里…</string>
+    <string name="teleprompter_clear">清空</string>
+    <string name="teleprompter_cancel">取消</string>
+    <string name="teleprompter_save">保存</string>
 </resources>

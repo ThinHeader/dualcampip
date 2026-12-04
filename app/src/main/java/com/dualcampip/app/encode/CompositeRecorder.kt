@@ -1,40 +1,53 @@
 package com.dualcampip.app.encode
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
-import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaRecorder
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Surface
+import com.dualcampip.app.audio.MicrophoneSource
 import com.dualcampip.app.gallery.GallerySaver
 import com.dualcampip.app.gallery.recordingDisplayName
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Encodes the compositor's surface as H.264 and the microphone as AAC, then muxes
+ * Encodes the compositor's surface as H.264 and the shared microphone as AAC, then muxes
  * them into one MP4 that [GallerySaver] publishes to the local gallery.
+ *
+ * The microphone is not owned here: [MicrophoneSource] feeds the same PCM to the
+ * teleprompter's recognizer, so opening a second AudioRecord (and getting silence) is
+ * avoided.
  */
-class CompositeRecorder(context: Context) {
+class CompositeRecorder(
+    context: Context,
+    private val microphone: MicrophoneSource,
+) {
     private val gallery = GallerySaver(context.applicationContext.contentResolver)
     private var uri: Uri? = null
     private var pfd: ParcelFileDescriptor? = null
     private var muxer: SampleMuxer? = null
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
-    private var audioRecord: AudioRecord? = null
     private var encoderSurface: Surface? = null
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
     private val audioRunning = AtomicBoolean(false)
+    private val audioQueue = LinkedBlockingQueue<ShortArray>()
     private var displayName: String = ""
     @Volatile private var failure: String? = null
     private var released = false
+
+    private val micSink = MicrophoneSource.Sink { samples, count ->
+        if (audioRunning.get()) {
+            audioQueue.offer(if (count == samples.size) samples else samples.copyOf(count))
+        }
+    }
 
     fun start(): Surface {
         check(!released)
@@ -51,15 +64,13 @@ class CompositeRecorder(context: Context) {
         encoderSurface = video.surface
         val audio = createAudioEncoder()
         audioCodec = audio
-        val mic = createMicrophone()
-        audioRecord = mic
 
         video.codec.start()
         audio.start()
-        mic.startRecording()
+        microphone.addSink(micSink)
         audioRunning.set(true)
         videoThread = Thread({ drainVideo(video.codec, sampleMuxer) }, "DualCamVideoDrain").also { it.start() }
-        audioThread = Thread({ pumpAudio(mic, audio, sampleMuxer) }, "DualCamAudio").also {
+        audioThread = Thread({ pumpAudio(audio, sampleMuxer) }, "DualCamAudio").also {
             it.start()
         }
         return video.surface
@@ -72,6 +83,7 @@ class CompositeRecorder(context: Context) {
 
     fun finish(): String {
         audioRunning.set(false)
+        microphone.removeSink(micSink)
         audioThread?.join(2_500)
         videoThread?.join(4_000)
         val sampleMuxer = muxer
@@ -90,6 +102,7 @@ class CompositeRecorder(context: Context) {
 
     fun abort() {
         audioRunning.set(false)
+        microphone.removeSink(micSink)
         runCatching { audioThread?.join(400) }
         runCatching { videoThread?.join(400) }
         runCatching { muxer?.finish() }
@@ -124,25 +137,37 @@ class CompositeRecorder(context: Context) {
         }
     }
 
-    private fun pumpAudio(mic: AudioRecord, codec: MediaCodec, sampleMuxer: SampleMuxer) {
+    private fun pumpAudio(codec: MediaCodec, sampleMuxer: SampleMuxer) {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val buffer = ByteArray(EncodeConfig.AAC_FRAME_SAMPLES * EncodeConfig.AUDIO_BYTES_PER_SAMPLE)
         var samplesQueued = 0L
         while (audioRunning.get() && failure == null) {
-            val read = mic.read(buffer, 0, buffer.size)
-            if (read == 0) continue
-            if (read < 0) {
-                failure = failure ?: "microphone read failed"
-                break
-            }
-            val queued = queuePcm(codec, sampleMuxer, buffer, read, samplesQueued)
+            val chunk = audioQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+            val bytes = toBytes(chunk)
+            val queued = queuePcm(codec, sampleMuxer, bytes, bytes.size, samplesQueued)
+            if (queued < 0) break
+            samplesQueued += queued
+        }
+        // Keep whatever the capture thread delivered before it was unsubscribed.
+        while (failure == null) {
+            val chunk = audioQueue.poll() ?: break
+            val bytes = toBytes(chunk)
+            val queued = queuePcm(codec, sampleMuxer, bytes, bytes.size, samplesQueued)
             if (queued < 0) break
             samplesQueued += queued
         }
         val endPtsUs = samplesQueued * 1_000_000L / EncodeConfig.AUDIO_SAMPLE_RATE
         queueAudioEos(codec, sampleMuxer, endPtsUs)
         drainAudio(codec, sampleMuxer, waitEos = true)
-        runCatching { mic.stop() }
+    }
+
+    private fun toBytes(samples: ShortArray): ByteArray {
+        val bytes = ByteArray(samples.size * EncodeConfig.AUDIO_BYTES_PER_SAMPLE)
+        for (index in samples.indices) {
+            val value = samples[index].toInt()
+            bytes[index * 2] = (value and 0xFF).toByte()
+            bytes[index * 2 + 1] = ((value shr 8) and 0xFF).toByte()
+        }
+        return bytes
     }
 
     /**
@@ -273,40 +298,15 @@ class CompositeRecorder(context: Context) {
         return codec
     }
 
-    @SuppressLint("MissingPermission")
-    private fun createMicrophone(): AudioRecord {
-        val min = AudioRecord.getMinBufferSize(
-            EncodeConfig.AUDIO_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        if (min <= 0) throw IllegalStateException("microphone buffer unavailable")
-        val frameBytes = EncodeConfig.AAC_FRAME_SAMPLES * EncodeConfig.AUDIO_BYTES_PER_SAMPLE
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            EncodeConfig.AUDIO_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(min * 2, frameBytes * 8),
-        )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            throw IllegalStateException("microphone failed to initialize")
-        }
-        return record
-    }
-
     private fun releaseCodecs() {
         if (released) return
         released = true
-        runCatching { audioRecord?.release() }
         runCatching { audioCodec?.stop() }
         runCatching { audioCodec?.release() }
         runCatching { videoCodec?.stop() }
         runCatching { videoCodec?.release() }
         runCatching { encoderSurface?.release() }
         runCatching { pfd?.close() }
-        audioRecord = null
         audioCodec = null
         videoCodec = null
         encoderSurface = null
