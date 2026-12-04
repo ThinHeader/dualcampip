@@ -14,9 +14,10 @@ import java.util.concurrent.TimeUnit
 /**
  * Streaming Chinese speech recognition, entirely on device.
  *
- * The model is a 14M-parameter streaming zipformer (Apache-2.0) bundled under assets.
- * Recognition runs on its own thread so the microphone callback never blocks: the callback
- * only enqueues 16 kHz samples, and this class turns them into partial text.
+ * The model is a streaming zipformer trained on multi-dialect Mandarin (Apache-2.0),
+ * bundled under assets. Recognition runs on its own thread so the microphone callback
+ * never blocks: the callback only enqueues 16 kHz samples, and this class turns them
+ * into partial text.
  */
 class SherpaAsrEngine(
     context: Context,
@@ -40,12 +41,14 @@ class SherpaAsrEngine(
                 featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
                 modelConfig = OnlineModelConfig(
                     transducer = OnlineTransducerModelConfig(
-                        encoder = "$MODEL_DIR/encoder-epoch-99-avg-1.int8.onnx",
-                        decoder = "$MODEL_DIR/decoder-epoch-99-avg-1.onnx",
-                        joiner = "$MODEL_DIR/joiner-epoch-99-avg-1.int8.onnx",
+                        encoder = "$MODEL_DIR/encoder-epoch-20-avg-1-chunk-16-left-128.int8.onnx",
+                        decoder = "$MODEL_DIR/decoder-epoch-20-avg-1-chunk-16-left-128.onnx",
+                        joiner = "$MODEL_DIR/joiner-epoch-20-avg-1-chunk-16-left-128.int8.onnx",
                     ),
                     tokens = "$MODEL_DIR/tokens.txt",
-                    modelType = "zipformer",
+                    // This checkpoint is exported from the zipformer2 recipe; the older
+                    // "zipformer" value makes the native decoder abort on load.
+                    modelType = "zipformer2",
                     numThreads = 2,
                 ),
                 enableEndpoint = true,
@@ -120,7 +123,7 @@ class SherpaAsrEngine(
 
     companion object {
         const val SAMPLE_RATE = 16_000
-        const val MODEL_DIR = "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23"
+        const val MODEL_DIR = "sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13"
 
         private const val TAG = "DualCamPiP"
     }

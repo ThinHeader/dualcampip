@@ -19,11 +19,16 @@
 
 ## 识别
 
-- 运行时：sherpa-onnx `v1.13.5`（JitPack）。
-- 模型：`sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`，14M 参数，中文流式 zipformer。
-- 模型来源：<https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23>
-- 许可证：Apache-2.0。模型文件原样放在 `app/src/main/assets/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/`，随 APK 分发；再分发时保留该许可证与来源说明。
-- 权重约 30 MB，编码器为 int8。识别线程把部分结果通过回调交给 UI，端点检测后重置流。
+- 运行时：sherpa-onnx `v2.0.2`（JitPack）。
+- 模型配置：`modelType = "zipformer2"`。这个 checkpoint 来自 zipformer2 配方，写成 `"zipformer"` 会让原生解码器在加载时直接退出（日志只有一行 `attention_dims` 警告，不抛异常）。
+- 模型：`sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13`，多口音普通话流式 zipformer，编码器 int8。
+- 模型来源：<https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13>
+- 许可证：Apache-2.0。模型文件原样放在 `app/src/main/assets/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13/`，随 APK 分发；再分发时保留该许可证与来源说明。
+- 权重约 73 MB（encoder int8 67 MB、decoder 5 MB、joiner 1 MB）。识别线程把部分结果通过回调交给 UI，端点检测后重置流。
+
+### 为什么换掉 14M 模型
+
+2023 年的 14M 中文模型参数量只有十分之一，实测字级错误率 12.9%，常见错误是整词替换（“光合作用”变“光和作用”），提词器因此容易卡住。换成多口音普通话模型后错误率降到 5.9%（同条件基准，5 句教学内容 × 3 音色或语速 × 3 档噪声）。更大的 160 MB 模型只在强噪声下更好（5dB 噪声 6.1% 对 8.7%），体积与 CPU 都不划算，故未采用。
 
 ## 匹配与滚动
 

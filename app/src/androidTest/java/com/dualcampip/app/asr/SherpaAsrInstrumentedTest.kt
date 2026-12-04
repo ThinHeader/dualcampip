@@ -30,7 +30,9 @@ class SherpaAsrInstrumentedTest {
 
         val results = LinkedBlockingQueue<String>()
         val engine = SherpaAsrEngine(context) { results.offer(it) }
+        val loadStarted = System.nanoTime()
         engine.start()
+        Log.i(TAG, "modelLoadMs=${(System.nanoTime() - loadStarted) / 1_000_000}")
         try {
             var offset = 0
             val chunk = 1_600
@@ -41,12 +43,15 @@ class SherpaAsrInstrumentedTest {
                 Thread.sleep(20)
             }
 
+            val feedEnded = System.nanoTime()
             var best = ""
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             while (System.nanoTime() < deadline) {
                 val text = results.poll(500, TimeUnit.MILLISECONDS) ?: break
                 if (text.length > best.length) best = text
             }
+            val audioSeconds = wav.samples.size / 16_000f
+            Log.i(TAG, "audioSeconds=$audioSeconds decodeLagMs=${(System.nanoTime() - feedEnded) / 1_000_000}")
             Log.i(TAG, "recognized=$best")
             assertTrue("empty recognition", best.isNotEmpty())
             assertTrue("too short: $best", best.replace(" ", "").length >= 4)
