@@ -1,6 +1,9 @@
 .gradle/
 build/
 local.properties
+# Release signing material: never commit the keystore or its passwords.
+keystore.properties
+.keystore/
 *.iml
 .idea/
 .cxx/

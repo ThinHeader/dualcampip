@@ -36,6 +36,14 @@
 
 调试包：`app/build/outputs/apk/debug/app-debug.apk`。
 
+发布包需要签名材料，脚本从仓库根目录的 `keystore.properties` 读取（该文件和 `.keystore/` 都在 `.gitignore` 里，不会提交）：
+
+```bash
+./gradlew :app:assembleRelease -Pabis=arm64-v8a
+```
+
+产物是 `app/build/outputs/apk/release/app-release.apk`，签名证书 `CN=DualCamPiP`。没有 `keystore.properties` 时 release 变体不带签名配置，只能产出未签名包，适合只做编译检查。
+
 ## 怎么用
 
 1. 授予相机和麦克风。
@@ -76,7 +84,7 @@
 - 视频时间戳从 0 起算。音频按 AAC 每帧 1024 个采样计时，避免几帧共用一个时间戳时播放变快。长录像的漂移没有单独校正。
 - 单元测试覆盖的是画中画几何、纹理坐标、并发相机配对、文件名、重采样和提词匹配，不是真机出图。仪器测试会在设备上用一段中文 WAV 跑识别并检查游标推进。
 - 提词识别模型是多口音普通话流式 zipformer（约 73 MB）。安静环境基本可用；嘈杂环境或口音重时错误率上升，匹配会变慢。模型只支持中文。
-- 首次打开提词器要加载模型（模拟器上约 4.5 秒），面板会显示「正在加载离线识别模型」。debug APK 因此约 138 MB（arm64，含 73 MB 模型和约 32 MB 原生库）。
+- 首次打开提词器要加载模型（模拟器上约 4.5 秒），面板会显示「正在加载离线识别模型」。release APK 约 130 MB（arm64，含 73 MB 模型和约 32 MB 原生库）。
 
 ## 真机记录
 
